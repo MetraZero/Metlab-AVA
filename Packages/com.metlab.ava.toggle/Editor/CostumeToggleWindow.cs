@@ -1,5 +1,24 @@
-// v0.12.0
+﻿// v0.19.0
 // トグルをつくるやつ 本体ウィンドウ（横長・左右2ペイン・タブUI）。
+// v0.19.0: ウィンドウ下端にステータスバーを追加。生成ボタンで「更新中…」→「更新完了　衣装なし N件」（失敗時は「更新失敗」）。
+//          衣装なし＝対象がアップロード時に存在しない（EditorOnly 等）ため作らなかったスイッチ。一覧はマウスを乗せると出る。
+//          v0.18.0 の「衣装なしがあるとダイアログ」はステータスバー表示に置き換え。アンインストールも完了を表示。
+// v0.18.0: 対象がアップロード時に存在しない（自分か親が EditorOnly／アバター外）アイテムを確認事項に表示。
+//          生成時にそうしたアイテムがあれば、スイッチを作らなかった旨をダイアログで知らせる。
+// v0.17.1: 「すべてのコーディネイトでONにする」チェックを常に操作可能にした（自動表示アイテムでも灰色にしない）。
+// v0.17.0: アイテムに「すべてのコーディネイトでONにする」を復活。コーディネイトタブでは該当アイテムがON固定（灰色・変更不可）、
+//          排他カテゴリでは選択欄ごと固定。旧データの自動移行を廃止。
+// v0.16.0: コーディネイトタブで、アイテムごとに「指定なし／ON／OFF」を選べるようにした（OFFにする指定を追加）。
+//          排他カテゴリの選択肢に「(すべて外す)」を追加。シーンプレビューは生成と同じ判定（ResolvePresetItem）を使う。
+// v0.15.0: テンプレート保存時に対象オブジェクトの階層パスを記録し、読込時に紐づけを自動復元するようにした
+//          （パスで見つからなければアバター内の同名オブジェクト（一意な場合）を採用）。
+// v0.14.0: 「すべてのコーディネイトでONにする」を廃止（既存データは開いた時に各コーデのON指定へ自動変換）。
+//          カテゴリに「コーデで指定が無ければそのまま」、アイテムに「コーデで指定が無いとき（カテゴリに従う/そのまま/OFF）」を追加。
+//          アイテムの設定がカテゴリより優先。コーデタブとシーンプレビューも「そのまま」に対応。
+// v0.13.0: 左ツリーをフォルダ単位で表示（ツリーの上から順＝生成されるメニューの並び）。
+//          ▲▼はフォルダ／フォルダなしカテゴリ単位、フォルダ内ではカテゴリ単位で並び替え。
+//          コーディネイトの位置（先頭/末尾）をオプションで選べるようにし、ツリーと構成プレビューにも反映。
+// v0.12.1: 名前を「トグルをつくるやつ」、メニューを「Tools/Metlab/トグルをつくるやつ」に変更（配布版とそろえた）。
 // v0.12.0: 「保存・読込」を独立タブに分離（読込をオプションから移動）。保存は手動＝任意で、生成時に自動バックアップされる旨を明記。
 //          不要になった「対象を全部OFF（トグル基準リセット）」ボタンを削除（初期ONのフォールバック安全性は MA の isDefault が担保）。
 // v0.11.0: 拡張名を「トグルメニューをつくるやつ」に変更。メニューを「Tools/メトラボ/」に統一（MetLab/Metlabo の表記ゆれ解消）。
@@ -59,13 +78,16 @@ namespace Metlab.Toggle
         // 構造変更はイテレーション後に遅延適用（IMGUIレイアウト不整合を避ける）
         private (int gi, int ii) _pendingDeleteItem = (-1, -1);
         private int _pendingDeleteCat = -1;
-        private (int from, int to) _pendingMoveCat = (-1, -1);
+        // メニュー順の並び替え：block=ブロック番号、pos=フォルダ内の位置（-1ならブロックごと移動）、dir=-1上/+1下
+        private (int block, int pos, int dir) _pendingMoveMenu = (-1, -1, 0);
         private (int fromGi, int fromIi, int toGi, int toIndex) _pendingMoveItem = (-1, -1, -1, -1);
 
         private GUIStyle _rowStyle;
         private static readonly Color SelColor = new Color(0.40f, 0.62f, 1f);
         // カテゴリの折りたたみ状態（セッション内・カテゴリ参照で保持）
         private readonly HashSet<CostumeGroup> _collapsed = new HashSet<CostumeGroup>();
+        // フォルダの折りたたみ状態（セッション内・フォルダ名で保持）
+        private readonly HashSet<string> _collapsedFolders = new HashSet<string>();
 
         [MenuItem("Tools/Metlab/トグルをつくるやつ")]
         public static void Open()
@@ -98,6 +120,20 @@ namespace Metlab.Toggle
         private void OnGUI()
         {
             DrawTopBar();
+            using (new EditorGUILayout.VerticalScope(GUILayout.ExpandHeight(true)))
+                DrawBody();
+            DrawStatusBar();
+
+            // 「更新中」を一度描画してから生成を走らせる（生成は同期処理で、その間は画面が止まるため）
+            if (_generateRequested && Event.current.type == EventType.Repaint)
+            {
+                _generateRequested = false;
+                EditorApplication.delayCall += RunGenerate;
+            }
+        }
+
+        private void DrawBody()
+        {
             if (_avatar == null)
             {
                 EditorGUILayout.HelpBox("対象のアバター(VRCAvatarDescriptor)を指定してください。", MessageType.Warning);
@@ -139,7 +175,7 @@ namespace Metlab.Toggle
                 using (var check = new EditorGUI.ChangeCheckScope())
                 {
                     _avatar = (VRCAvatarDescriptor)EditorGUILayout.ObjectField(_avatar, typeof(VRCAvatarDescriptor), true, GUILayout.Width(220));
-                    if (check.changed) { _config = null; _selGroup = _selItem = _selPreset = -1; TryLoadConfig(); }
+                    if (check.changed) { _config = null; _selGroup = _selItem = _selPreset = -1; TryLoadConfig(); ClearStatus(); }
                 }
                 GUILayout.FlexibleSpace();
 
@@ -150,28 +186,130 @@ namespace Metlab.Toggle
 
                     var prev = GUI.backgroundColor;
                     GUI.backgroundColor = new Color(0.6f, 0.9f, 0.6f);
-                    if (GUILayout.Button("生成 / 作り直す", EditorStyles.toolbarButton, GUILayout.Width(110)))
-                        DoGenerate();
+                    using (new EditorGUI.DisabledScope(IsBusy))
+                    {
+                        if (GUILayout.Button("生成 / 作り直す", EditorStyles.toolbarButton, GUILayout.Width(110)))
+                            RequestGenerate();
+                    }
                     GUI.backgroundColor = prev;
 
-                    using (new EditorGUI.DisabledScope(!generated))
+                    using (new EditorGUI.DisabledScope(!generated || IsBusy))
                     {
                         if (GUILayout.Button("アンインストール", EditorStyles.toolbarButton, GUILayout.Width(110)))
                         {
                             if (EditorUtility.DisplayDialog("確認", "生成した MA 部品を削除します。設定は残ります。", "削除", "キャンセル"))
+                            {
                                 CostumeToggleGenerator.RemoveGenerated(_config);
+                                SetStatus(StatusKind.Info, "アンインストール完了", "");
+                            }
                         }
                     }
                 }
             }
         }
 
-        private void DoGenerate()
+        // =============================================================
+        //  生成（更新中 → 更新完了 をステータスバーに表示）
+        // =============================================================
+
+        private bool IsBusy => _generateRequested || _generating;
+
+        /// <summary>生成を予約する。ステータスを「更新中」にして、その表示が描画された後に RunGenerate が走る。</summary>
+        private void RequestGenerate()
         {
-            if (CostumeToggleGenerator.Generate(_config, out string msg))
-                ShowNotification(new GUIContent("生成しました"));
-            else
-                EditorUtility.DisplayDialog("生成できません", msg, "OK");
+            if (IsBusy || _config == null) return;
+            _generateRequested = true;
+            SetStatus(StatusKind.Busy, "更新中…", "");
+        }
+
+        private void RunGenerate()
+        {
+            if (this == null) return; // 予約後にウィンドウが閉じられた
+            if (_config == null || _avatar == null) { ClearStatus(); return; }
+
+            _generating = true;
+            try
+            {
+                bool ok = CostumeToggleGenerator.Generate(_config, out string msg);
+                if (!ok)
+                {
+                    SetStatus(StatusKind.Error, "更新失敗", msg);
+                    EditorUtility.DisplayDialog("生成できません", msg, "OK");
+                    return;
+                }
+
+                // アップロード時に対象が存在しない（EditorOnly 等）ため作らなかったスイッチ＝「衣装なし」
+                var excluded = new List<string>();
+                foreach (var g in _config.groups)
+                    if (g?.items != null)
+                        foreach (var it in g.items)
+                            if (CostumeToggleConfig.ItemExcludedInBuild(it, _avatar.transform))
+                                excluded.Add($"{g.name}/{it.name}");
+
+                if (excluded.Count > 0)
+                    SetStatus(StatusKind.Warning, $"更新完了　衣装なし {excluded.Count}件",
+                        "アップロード時に存在しない（EditorOnly 等）ため作らなかったスイッチ:\n・" + string.Join("\n・", excluded));
+                else
+                    SetStatus(StatusKind.Info, "更新完了", msg);
+            }
+            catch (System.Exception e)
+            {
+                SetStatus(StatusKind.Error, "更新失敗（エラー）", e.Message);
+                Debug.LogException(e);
+            }
+            finally
+            {
+                _generating = false;
+                Repaint();
+            }
+        }
+
+        // =============================================================
+        //  ステータスバー（ウィンドウ下端）
+        // =============================================================
+
+        private enum StatusKind { None, Info, Busy, Warning, Error }
+
+        private bool _generateRequested;   // 生成予約中（「更新中」を描画待ち）
+        private bool _generating;          // 生成処理中
+        private StatusKind _statusKind = StatusKind.None;
+        private string _statusText = "";
+        private string _statusDetail = "";  // マウスを乗せると出る詳細（衣装なしの一覧など）
+        private string _statusTime = "";
+
+        private void SetStatus(StatusKind kind, string text, string detail)
+        {
+            _statusKind = kind;
+            _statusText = text ?? "";
+            _statusDetail = detail ?? "";
+            _statusTime = kind == StatusKind.None ? "" : System.DateTime.Now.ToString("HH:mm:ss");
+            Repaint();
+        }
+
+        private void ClearStatus() => SetStatus(StatusKind.None, "", "");
+
+        private void DrawStatusBar()
+        {
+            const float height = 20f;
+            using (new EditorGUILayout.HorizontalScope(EditorStyles.toolbar, GUILayout.Height(height)))
+            {
+                string icon = null;
+                switch (_statusKind)
+                {
+                    case StatusKind.Info: icon = "console.infoicon.sml"; break;
+                    case StatusKind.Busy: icon = "WaitSpin00"; break;
+                    case StatusKind.Warning: icon = "console.warnicon.sml"; break;
+                    case StatusKind.Error: icon = "console.erroricon.sml"; break;
+                }
+                if (icon != null)
+                    GUILayout.Label(EditorGUIUtility.IconContent(icon), GUILayout.Width(18), GUILayout.Height(height - 2));
+
+                string tip = string.IsNullOrEmpty(_statusDetail) ? null : _statusDetail;
+                GUILayout.Label(new GUIContent(_statusText, tip), EditorStyles.miniLabel);
+                GUILayout.FlexibleSpace();
+                if (!string.IsNullOrEmpty(_statusTime))
+                    GUILayout.Label(_statusTime, EditorStyles.miniLabel);
+            }
         }
 
         // =============================================================
@@ -183,23 +321,34 @@ namespace Metlab.Toggle
             ClampToggleSelection();
             _pendingDeleteItem = (-1, -1);
             _pendingDeleteCat = -1;
-            _pendingMoveCat = (-1, -1);
+            _pendingMoveMenu = (-1, -1, 0);
             _pendingMoveItem = (-1, -1, -1, -1);
 
-            // 左ペイン：ツリー
+            // 左ペイン：ツリー（上から順に、生成されるメニューと同じ並び）
             using (new EditorGUILayout.VerticalScope(GUILayout.Width(290)))
             {
                 using (new EditorGUILayout.HorizontalScope())
                 {
-                    EditorGUILayout.LabelField("構成（ドラッグで他カテゴリへ移動）", EditorStyles.miniBoldLabel);
+                    EditorGUILayout.LabelField(new GUIContent("構成＝メニュー順",
+                        "上から順にメニューへ並びます。▲▼で並び替え、アイテムはドラッグで他カテゴリへ移動できます。"), EditorStyles.miniBoldLabel);
                     if (GUILayout.Button("全部畳む", EditorStyles.miniButtonLeft, GUILayout.Width(56)))
                         foreach (var g in _config.groups) if (g != null) _collapsed.Add(g);
                     if (GUILayout.Button("全部開く", EditorStyles.miniButtonRight, GUILayout.Width(56)))
-                        _collapsed.Clear();
+                    { _collapsed.Clear(); _collapsedFolders.Clear(); }
                 }
                 _leftScroll = EditorGUILayout.BeginScrollView(_leftScroll);
-                for (int gi = 0; gi < _config.groups.Count; gi++)
-                    DrawCategoryNode(gi);
+                bool hasPresets = _config.presets != null && _config.presets.Any(p => p != null);
+                if (hasPresets && _config.coordinatePlacement == CoordinatePlacement.First) DrawCoordinateRow();
+                var blocks = _config.BuildMenuBlocks();
+                for (int bi = 0; bi < blocks.Count; bi++)
+                {
+                    var b = blocks[bi];
+                    if (b.IsFolder)
+                        DrawFolderNode(b, bi, blocks.Count);
+                    else
+                        DrawCategoryNode(b.groupIndices[0], bi, -1, bi > 0, bi < blocks.Count - 1, 0);
+                }
+                if (hasPresets && _config.coordinatePlacement == CoordinatePlacement.Last) DrawCoordinateRow();
                 EditorGUILayout.EndScrollView();
 
                 if (GUILayout.Button("＋ カテゴリを追加", GUILayout.Height(24)))
@@ -226,27 +375,71 @@ namespace Metlab.Toggle
             }
         }
 
-        private void DrawCategoryNode(int gi)
+        // フォルダ（中間フォルダ）の見出し行と、その中のカテゴリ
+        private void DrawFolderNode(MenuBlock block, int bi, int blockCount)
+        {
+            bool collapsed = _collapsedFolders.Contains(block.section);
+            using (new EditorGUILayout.HorizontalScope())
+            {
+                if (GUILayout.Button(collapsed ? "▶" : "▼", EditorStyles.miniButton, GUILayout.Width(22)))
+                {
+                    if (collapsed) _collapsedFolders.Remove(block.section); else _collapsedFolders.Add(block.section);
+                }
+                using (new EditorGUI.DisabledScope(bi == 0))
+                    if (GUILayout.Button("▲", EditorStyles.miniButtonLeft, GUILayout.Width(20))) _pendingMoveMenu = (bi, -1, -1);
+                using (new EditorGUI.DisabledScope(bi == blockCount - 1))
+                    if (GUILayout.Button("▼", EditorStyles.miniButtonRight, GUILayout.Width(20))) _pendingMoveMenu = (bi, -1, +1);
+
+                Rect r = GUILayoutUtility.GetRect(GUIContent.none, EditorStyles.boldLabel, GUILayout.Height(18), GUILayout.ExpandWidth(true));
+                string countTag = collapsed ? $"  ({block.groupIndices.Count})" : "";
+                var lr = r; lr.xMin += 4;
+                GUI.Label(lr, "▣ " + block.section + "（フォルダ）" + countTag, EditorStyles.boldLabel);
+            }
+
+            if (!collapsed)
+            {
+                int n = block.groupIndices.Count;
+                for (int pos = 0; pos < n; pos++)
+                    DrawCategoryNode(block.groupIndices[pos], bi, pos, pos > 0, pos < n - 1, 14);
+            }
+            EditorGUILayout.Space(2);
+        }
+
+        // コーディネイトフォルダの位置を示す行（位置はオプションタブで変更）
+        private void DrawCoordinateRow()
+        {
+            using (new EditorGUI.DisabledScope(true))
+            using (new EditorGUILayout.HorizontalScope())
+            {
+                GUILayout.Space(70);
+                GUILayout.Label(new GUIContent("▸ " + DisplayName(_config.coordinateMenuName, "コーディネイト") + "（位置はオプションで変更）",
+                    "コーディネイトのフォルダ。先頭/末尾はオプションタブで切り替えられます。"), RowStyle);
+            }
+            EditorGUILayout.Space(4);
+        }
+
+        // block/pos は並び替え用（pos=-1 はブロックごと移動するフォルダなしカテゴリ）。indent はフォルダ内の字下げ量
+        private void DrawCategoryNode(int gi, int block, int pos, bool canUp, bool canDown, float indent)
         {
             var group = _config.groups[gi];
             bool collapsed = _collapsed.Contains(group);
 
             using (new EditorGUILayout.HorizontalScope())
             {
+                if (indent > 0) GUILayout.Space(indent);
                 // 折りたたみトグル
                 if (GUILayout.Button(collapsed ? "▶" : "▼", EditorStyles.miniButton, GUILayout.Width(22)))
                 {
                     if (collapsed) _collapsed.Remove(group); else _collapsed.Add(group);
                 }
-                using (new EditorGUI.DisabledScope(gi == 0))
-                    if (GUILayout.Button("▲", EditorStyles.miniButtonLeft, GUILayout.Width(20))) _pendingMoveCat = (gi, gi - 1);
-                using (new EditorGUI.DisabledScope(gi == _config.groups.Count - 1))
-                    if (GUILayout.Button("▼", EditorStyles.miniButtonRight, GUILayout.Width(20))) _pendingMoveCat = (gi, gi + 1);
+                using (new EditorGUI.DisabledScope(!canUp))
+                    if (GUILayout.Button("▲", EditorStyles.miniButtonLeft, GUILayout.Width(20))) _pendingMoveMenu = (block, pos, -1);
+                using (new EditorGUI.DisabledScope(!canDown))
+                    if (GUILayout.Button("▼", EditorStyles.miniButtonRight, GUILayout.Width(20))) _pendingMoveMenu = (block, pos, +1);
 
                 Rect r = GUILayoutUtility.GetRect(GUIContent.none, RowStyle, GUILayout.Height(18), GUILayout.ExpandWidth(true));
-                string secTag = string.IsNullOrEmpty(group.section) ? "" : $"  ［{group.section}］";
-                string countTag = collapsed ? $"  ({group.items.Count})" : "";
-                DrawRowLabel(r, (group.exclusive ? "◉ " : "▸ ") + DisplayName(group.name, $"カテゴリ{gi + 1}") + secTag + countTag, _selGroup == gi && _selItem < 0, 0);
+                string countTag = (collapsed ? $"  ({group.items.Count})" : "") + (group.keepIfUnsetInPreset ? "  [コーデ時そのまま]" : "");
+                DrawRowLabel(r, (group.exclusive ? "◉ " : "▸ ") + DisplayName(group.name, $"カテゴリ{gi + 1}") + countTag, _selGroup == gi && _selItem < 0, 0);
                 HandleCategoryHeaderEvents(r, gi);
 
                 if (GUILayout.Button("×", GUILayout.Width(22))) _pendingDeleteCat = gi;
@@ -259,10 +452,10 @@ namespace Metlab.Toggle
                     var item = group.items[ii];
                     using (new EditorGUILayout.HorizontalScope())
                     {
-                        GUILayout.Space(16);
+                        GUILayout.Space(16 + indent);
                         Rect r = GUILayoutUtility.GetRect(GUIContent.none, RowStyle, GUILayout.Height(18), GUILayout.ExpandWidth(true));
                         bool hasCond = item.hideWhen != null && item.hideWhen.Count > 0;
-                        string tag = (item.autoShowWhenUncovered && hasCond ? "  [自動]" : (item.defaultOn ? "  (初期ON)" : "")) + (hasCond ? "  [条件]" : "") + (item.onInAllPresets ? "  [全コーデ]" : "");
+                        string tag = (item.autoShowWhenUncovered && hasCond ? "  [自動]" : (item.defaultOn ? "  (初期ON)" : "")) + (hasCond ? "  [条件]" : "") + (item.IsOnInAllPresets ? "  [全コーデON]" : "") + ItemKeepTag(group, item);
                         DrawRowLabel(r, "・" + DisplayName(item.name, $"アイテム{ii + 1}") + tag, _selGroup == gi && _selItem == ii, 0);
                         HandleItemRowEvents(r, gi, ii);
                         if (GUILayout.Button("×", GUILayout.Width(22))) _pendingDeleteItem = (gi, ii);
@@ -271,7 +464,7 @@ namespace Metlab.Toggle
 
                 using (new EditorGUILayout.HorizontalScope())
                 {
-                    GUILayout.Space(16);
+                    GUILayout.Space(16 + indent);
                     if (GUILayout.Button("＋ アイテム", EditorStyles.miniButton))
                     {
                         RecordConfig("アイテム追加");
@@ -396,10 +589,10 @@ namespace Metlab.Toggle
                 }
                 _pendingDeleteCat = -1;
             }
-            if (_pendingMoveCat.from >= 0)
+            if (_pendingMoveMenu.block >= 0)
             {
-                MoveCategory(_pendingMoveCat.from, _pendingMoveCat.to);
-                _pendingMoveCat = (-1, -1);
+                MoveInMenu(_pendingMoveMenu.block, _pendingMoveMenu.pos, _pendingMoveMenu.dir);
+                _pendingMoveMenu = (-1, -1, 0);
             }
         }
 
@@ -420,15 +613,36 @@ namespace Metlab.Toggle
             _selGroup = toGi; _selItem = toIndex;
         }
 
-        private void MoveCategory(int from, int to)
+        // メニュー順の並び替え。pos<0 ならブロック（フォルダ or フォルダなしカテゴリ）ごと、pos>=0 ならフォルダ内のカテゴリを1つ動かす。
+        // 並び替え後は groups をブロック順に詰め直す（同じフォルダのカテゴリが連続し、リスト順＝メニュー順になる）。
+        private void MoveInMenu(int block, int pos, int dir)
         {
-            if (from < 0 || from >= _config.groups.Count) return;
-            if (to < 0 || to >= _config.groups.Count) return;
-            RecordConfig("カテゴリ移動");
-            var g = _config.groups[from];
-            _config.groups.RemoveAt(from);
-            _config.groups.Insert(to, g);
-            _selGroup = to; _selItem = -1;
+            var blocks = _config.BuildMenuBlocks();
+            if (block < 0 || block >= blocks.Count) return;
+
+            CostumeGroup moved = null;
+            if (pos < 0)
+            {
+                int to = block + dir;
+                if (to < 0 || to >= blocks.Count) return;
+                (blocks[block], blocks[to]) = (blocks[to], blocks[block]);
+                if (!blocks[to].IsFolder) moved = _config.groups[blocks[to].groupIndices[0]];
+            }
+            else
+            {
+                var idx = blocks[block].groupIndices;
+                int to = pos + dir;
+                if (pos >= idx.Count || to < 0 || to >= idx.Count) return;
+                (idx[pos], idx[to]) = (idx[to], idx[pos]);
+                moved = _config.groups[idx[to]];
+            }
+
+            // 選択はオブジェクトで追従（動かしたカテゴリがあればそれを選択）
+            CostumeGroup selected = (_selGroup >= 0 && _selGroup < _config.groups.Count) ? _config.groups[_selGroup] : null;
+            RecordConfig("メニュー並び替え");
+            _config.ApplyMenuBlocks(blocks);
+            if (moved != null) { _selGroup = _config.groups.IndexOf(moved); _selItem = -1; }
+            else if (selected != null) _selGroup = _config.groups.IndexOf(selected);
         }
 
         private void DrawGroupDetail(CostumeGroup group)
@@ -439,7 +653,11 @@ namespace Metlab.Toggle
                 string name = EditorGUILayout.TextField("カテゴリ名", group.name);
                 var icon = (Texture2D)EditorGUILayout.ObjectField("アイコン", group.icon, typeof(Texture2D), false);
                 bool exclusive = EditorGUILayout.ToggleLeft("排他（このカテゴリ内では同時に1つだけ）", group.exclusive);
-                if (c.changed) { RecordConfig("カテゴリ編集"); group.name = name; group.icon = icon; group.exclusive = exclusive; }
+                bool keep = EditorGUILayout.ToggleLeft(
+                    new GUIContent("コーデで指定が無ければそのまま（外さない）",
+                        "ONにすると、コーディネイトでONにしていないこのカテゴリのアイテムは、コーデを切り替えても今の状態のまま残ります。\nアイテムごとの設定があればそちらが優先されます。"),
+                    group.keepIfUnsetInPreset);
+                if (c.changed) { RecordConfig("カテゴリ編集"); group.name = name; group.icon = icon; group.exclusive = exclusive; group.keepIfUnsetInPreset = keep; }
             }
 
             // 所属フォルダ（中間フォルダ）
@@ -481,10 +699,24 @@ namespace Metlab.Toggle
                 string name = EditorGUILayout.TextField("アイテム名", item.name);
                 var icon = (Texture2D)EditorGUILayout.ObjectField("アイコン", item.icon, typeof(Texture2D), false);
                 bool defOn = EditorGUILayout.ToggleLeft("初期状態でONにする", item.defaultOn);
-                bool onAll = EditorGUILayout.ToggleLeft(
-                    new GUIContent("すべてのコーディネイトでONにする", "各コーデで毎回チェックしなくても、全コーデで自動的にONになります"),
+                bool allOn = EditorGUILayout.ToggleLeft(
+                    new GUIContent("すべてのコーディネイトでONにする",
+                        "ONにすると、どのコーディネイトを選んでもこのアイテムはONになります（コーディネイト側では灰色になりOFFにできません）。"),
                     item.onInAllPresets);
-                if (c.changed) { RecordConfig("アイテム編集"); item.name = name; item.icon = icon; item.defaultOn = defOn; item.onInAllPresets = onAll; }
+                int modeIdx = EditorGUILayout.Popup(
+                    new GUIContent("コーデで指定が無いとき", "コーディネイトでONにしていないとき、このアイテムをどうするか。カテゴリの設定よりこちらが優先されます。"),
+                    (int)item.presetUnsetMode, UnsetModeLabels(SelectedGroupKeeps()));
+                if (c.changed) { RecordConfig("アイテム編集"); item.name = name; item.icon = icon; item.defaultOn = defOn; item.onInAllPresets = allOn; item.presetUnsetMode = (PresetUnsetMode)modeIdx; }
+            }
+            if (item.onInAllPresets && item.autoShowWhenUncovered)
+                EditorGUILayout.HelpBox("自動表示アイテムはコーディネイトの対象外のため、「すべてのコーディネイトでON」は効きません。", MessageType.Info);
+            if (item.IsOnInAllPresets && SelectedGroupIsExclusive())
+            {
+                var locked = CostumeToggleConfig.LockedExclusiveItem(_config.groups[_selGroup]);
+                EditorGUILayout.HelpBox(ReferenceEquals(locked, item)
+                    ? "排他カテゴリのため、すべてのコーディネイトでこのアイテムが選択された状態に固定されます。"
+                    : $"このカテゴリでは「{DisplayName(locked?.name, "先のアイテム")}」が先に全コーデONになっているため、こちらは使われません（排他カテゴリでは1つだけ有効）。",
+                    MessageType.Info);
             }
 
             EditorGUILayout.Space();
@@ -773,20 +1005,32 @@ namespace Metlab.Toggle
 
                     if (group.exclusive)
                     {
-                        var names = new List<string> { "(なし)" };
-                        names.AddRange(group.items.Select((it, idx) => DisplayName(it.name, $"アイテム{idx + 1}")));
-                        int cur = 0;
-                        for (int i = 0; i < group.items.Count; i++)
-                            if (IsItemOn(preset, group.name, group.items[i].name)) { cur = i + 1; break; }
+                        bool anyKeep = group.items.Any(it => it != null && CostumeToggleConfig.KeepsWhenUnset(group, it));
+                        bool allKeep = group.items.All(it => it == null || CostumeToggleConfig.KeepsWhenUnset(group, it));
+                        // 並び: [0]=指定なし / [1]=すべて外す / [2..]=アイテム
+                        const int FixedChoices = 2;
+                        string noneLabel = !anyKeep ? "(指定なし：外す)" : allKeep ? "(指定なし：そのまま)" : "(指定なし：そのまま扱いのみ残す)";
+                        var names = new List<string> { noneLabel, "(すべて外す)" };
+                        names.AddRange(group.items.Select((it, idx) => DisplayName(it?.name, $"アイテム{idx + 1}")));
+                        int cur = preset.IsGroupCleared(group.name) ? 1 : 0;
+                        var selectedItem = CostumeToggleConfig.SelectedExclusiveItem(preset, group);
+                        if (selectedItem != null) cur = group.items.IndexOf(selectedItem) + FixedChoices;
 
+                        var lockedItem = CostumeToggleConfig.LockedExclusiveItem(group);
+                        using (new EditorGUI.DisabledScope(lockedItem != null))
                         using (var c = new EditorGUI.ChangeCheckScope())
                         {
-                            int sel = EditorGUILayout.Popup("選択", cur, names.ToArray());
+                            int sel = EditorGUILayout.Popup(
+                                new GUIContent("選択", lockedItem != null ? "「すべてのコーディネイトでON」のアイテムがあるため固定されています" : ""),
+                                cur, names.Select(n => new GUIContent(n)).ToArray());
                             if (c.changed)
                             {
                                 RecordConfig("コーディネイト選択変更");
-                                foreach (var it in group.items) SetItemOn(preset, group.name, it.name, false);
-                                if (sel >= 1) SetItemOn(preset, group.name, group.items[sel - 1].name, true);
+                                foreach (var it in group.items)
+                                    if (it != null) preset.SetState(group.name, it.name, PresetItemState.Unset);
+                                preset.SetGroupCleared(group.name, sel == 1);
+                                if (sel >= FixedChoices && group.items[sel - FixedChoices] != null)
+                                    preset.SetState(group.name, group.items[sel - FixedChoices].name, PresetItemState.On);
                             }
                         }
                     }
@@ -794,11 +1038,28 @@ namespace Metlab.Toggle
                     {
                         foreach (var item in group.items)
                         {
-                            bool on = IsItemOn(preset, group.name, item.name);
-                            using (var c = new EditorGUI.ChangeCheckScope())
+                            if (item == null) continue;
+                            bool lockedOn = item.IsOnInAllPresets;
+                            var state = lockedOn ? PresetItemState.On : preset.GetState(group.name, item.name);
+                            // PresetItemState の並び（Unset, On, Off）に対応した表示名
+                            var labels = new[]
                             {
-                                bool v = EditorGUILayout.ToggleLeft(DisplayName(item.name, "アイテム"), on);
-                                if (c.changed) { RecordConfig("コーディネイト項目変更"); SetItemOn(preset, group.name, item.name, v); }
+                                CostumeToggleConfig.KeepsWhenUnset(group, item) ? "指定なし(そのまま)" : "指定なし(OFF)",
+                                "ON",
+                                "OFF",
+                            };
+                            using (new EditorGUILayout.HorizontalScope())
+                            {
+                                EditorGUILayout.LabelField(
+                                    new GUIContent(DisplayName(item.name, "アイテム") + (lockedOn ? "（全コーデON）" : ""),
+                                        lockedOn ? "「すべてのコーディネイトでON」のため変更できません（トグル設定タブで解除できます）" : ""),
+                                    GUILayout.MinWidth(60));
+                                using (new EditorGUI.DisabledScope(lockedOn))
+                                using (var c = new EditorGUI.ChangeCheckScope())
+                                {
+                                    int v = GUILayout.Toolbar((int)state, labels, GUILayout.Width(270));
+                                    if (c.changed) { RecordConfig("コーディネイト項目変更"); preset.SetState(group.name, item.name, (PresetItemState)v); }
+                                }
                             }
                         }
                     }
@@ -857,7 +1118,9 @@ namespace Metlab.Toggle
                 using (new EditorGUI.DisabledScope(_loadAsset == null))
                     if (GUILayout.Button("読込", GUILayout.Width(80))) LoadTemplate();
             }
-            EditorGUILayout.HelpBox("読み込むと現在の設定を上書きします。対象オブジェクト等のシーン参照は解除され、割り当て直しが必要です（アイコン等のアセット参照は保持）。", MessageType.None);
+            EditorGUILayout.HelpBox("読み込むと現在の設定を上書きします。対象オブジェクト・素体は、保存時に記録したアバター内の位置（階層パス）から自動で紐づけ直します。\n" +
+                "位置で見つからない場合は、アバター内に同じ名前のオブジェクトが1つだけあればそれを使います。別アバターでも同じ構造なら紐づきます。\n" +
+                "※この機能より前に保存したテンプレート／バックアップには位置の記録が無いため、割り当て直しが必要です。", MessageType.None);
         }
 
         private int EstimateParamBits(out int paramCount)
@@ -866,7 +1129,9 @@ namespace Metlab.Toggle
             foreach (var g in _config.groups)
             {
                 if (g == null) continue;
-                int nonAuto = g.items.Count(it => it != null && !it.autoShowWhenUncovered);
+                // スイッチを作らないアイテム（未設定／EditorOnly 等で対象が消える）はパラメータを使わない
+                int nonAuto = g.items.Count(it => it != null && !it.autoShowWhenUncovered &&
+                                                  CostumeToggleConfig.ItemExistsInBuild(it, _avatar.transform));
                 if (nonAuto == 0) continue;
                 if (g.exclusive) { bits += (nonAuto >= 2 ? 8 : 1); paramCount += 1; } // 2件以上=Int(8bit)/1件=Bool(1bit)
                 else { bits += nonAuto; paramCount += nonAuto; }
@@ -900,6 +1165,10 @@ namespace Metlab.Toggle
                     bool hasShapes = it.bodyShapes != null && it.bodyShapes.Count(s => s != null && s.renderer != null) > 0;
                     if (objs == 0 && !hasShapes)
                         issues.Add($"対象オブジェクト未設定: {gname}/{iname}");
+                    else if (CostumeToggleConfig.ItemExcludedInBuild(it, _avatar.transform))
+                        issues.Add($"対象がアップロード時に存在しない（EditorOnly 等）ためスイッチを作りません: {gname}/{iname}");
+                    else if (it.objects.Any(o => o != null && !CostumeToggleConfig.ExistsInBuild(o, _avatar.transform)))
+                        issues.Add($"対象の一部がアップロード時に存在しない（EditorOnly 等）ため除外して生成します: {gname}/{iname}");
                     if (it.hideWhen != null)
                         foreach (var r in it.hideWhen)
                         {
@@ -916,26 +1185,42 @@ namespace Metlab.Toggle
         private bool ItemExists(string gname, string iname)
             => _config.groups.Any(g => g != null && g.name == gname && g.items.Any(it => it != null && it.name == iname));
 
+        // 対象オブジェクト／素体が未割り当て（null）のアイテムがあるか
+        private bool HasUnassigned()
+            => _config.groups.Any(g => g?.items != null && g.items.Any(it => it != null &&
+                ((it.objects != null && it.objects.Any(o => o == null)) ||
+                 (it.bodyShapes != null && it.bodyShapes.Any(b => b != null && b.renderer == null)))));
+
         private void SaveTemplate()
         {
             string path = EditorUtility.SaveFilePanelInProject("設定テンプレートを保存", "CostumeToggleTemplate", "asset", "保存先を選択");
             if (string.IsNullOrEmpty(path)) return;
+            RecordConfig("階層パスの記録");
+            _config.RecordPaths(_avatar.transform); // シーン参照は .asset に残らないので階層パスで持たせる
             var asset = ScriptableObject.CreateInstance<CostumeTogglePreset>();
             JsonUtility.FromJsonOverwrite(JsonUtility.ToJson(_config), asset);
             AssetDatabase.CreateAsset(asset, path);
             AssetDatabase.SaveAssets();
             EditorUtility.DisplayDialog("衣装トグル",
-                "テンプレートを保存しました。\n※対象オブジェクト等のシーン参照は保存されません（アイコン等のアセット参照は保持）。\n" + path, "OK");
+                "テンプレートを保存しました。\n対象オブジェクト等はアバター内の位置（階層パス）として記録し、読込時に自動で紐づけ直します。\n" + path, "OK");
         }
 
         private void LoadTemplate()
         {
             if (_loadAsset == null) return;
             if (!EditorUtility.DisplayDialog("確認",
-                "現在の設定をテンプレートで上書きします。\n対象オブジェクト等のシーン参照は解除され、割り当て直しが必要です。", "上書き", "キャンセル")) return;
+                "現在の設定をテンプレートで上書きします。\n対象オブジェクト等は、記録された階層パスからこのアバター内で探して紐づけ直します。", "上書き", "キャンセル")) return;
             RecordConfig("テンプレート読込");
             JsonUtility.FromJsonOverwrite(JsonUtility.ToJson(_loadAsset), _config);
+            _config.RestoreReferences(_avatar.transform, out int restored, out int notFound);
+            EditorUtility.SetDirty(_config);
             _selGroup = -1; _selItem = -1; _selPreset = -1;
+
+            string msg = $"読み込みました。\n紐づけを復元: {restored}件";
+            if (notFound > 0) msg += $"\n見つからなかった: {notFound}件（名前や階層が変わった可能性があります。該当アイテムで割り当て直してください）";
+            if (restored == 0 && notFound == 0 && HasUnassigned())
+                msg += "\n\n※このテンプレートには階層パスが記録されていません（この機能より前に保存されたもの）。対象オブジェクトは割り当て直しが必要です。";
+            EditorUtility.DisplayDialog("衣装トグル", msg, "OK");
         }
 
         private void DrawOptionsTab()
@@ -954,6 +1239,9 @@ namespace Metlab.Toggle
                 bool wrap = EditorGUILayout.ToggleLeft("単一フォルダにまとめる（メインメニューの消費枠を1つに）", _config.wrapInFolder);
                 string menuName = EditorGUILayout.TextField("親フォルダ名", _config.menuName);
                 string coordName = EditorGUILayout.TextField("コーディネイトのフォルダ名", _config.coordinateMenuName);
+                int placement = EditorGUILayout.Popup(
+                    new GUIContent("コーディネイトの位置", "コーディネイトのフォルダをメニューの先頭/末尾どちらに置くか"),
+                    (int)_config.coordinatePlacement, new[] { "末尾（カテゴリの後ろ）", "先頭（カテゴリの前）" });
                 if (c.changed)
                 {
                     RecordConfig("オプション編集");
@@ -961,6 +1249,7 @@ namespace Metlab.Toggle
                     _config.wrapInFolder = wrap;
                     _config.menuName = menuName;
                     _config.coordinateMenuName = coordName;
+                    _config.coordinatePlacement = (CoordinatePlacement)placement;
                 }
             }
 
@@ -1003,19 +1292,35 @@ namespace Metlab.Toggle
             if (_config.wrapInFolder)
                 sb.AppendLine("└ " + DisplayName(_config.menuName, "衣装"));
 
-            // フォルダ（初出順）→ 所属カテゴリ、の順に表示。フォルダなしカテゴリは直下。
-            var sections = _config.groups.Where(g => g != null && !string.IsNullOrEmpty(g.section))
-                .Select(g => g.section).Distinct().ToList();
-            foreach (var s in sections)
+            // 生成と同じブロック順（トグル設定タブのツリーと同じ並び）で表示
+            var lines = new List<string>();
+            bool hasPresets = _config.presets != null && _config.presets.Any(p => p != null);
+            string coordLine = DisplayName(_config.coordinateMenuName, "コーディネイト") + " → 呼び出しボタン";
+            if (hasPresets && _config.coordinatePlacement == CoordinatePlacement.First) lines.Add(coordLine);
+            foreach (var b in _config.BuildMenuBlocks())
             {
-                sb.AppendLine(indent + "├ " + s + "（フォルダ）");
-                foreach (var g in _config.groups.Where(g => g != null && g.section == s))
-                    sb.AppendLine(indent + "│  ├ " + DisplayName(g.name, "カテゴリ") + " → トグル");
+                if (b.IsFolder)
+                {
+                    lines.Add(b.section + "（フォルダ）");
+                    foreach (int gi in b.groupIndices)
+                        lines.Add("│  ├ " + DisplayName(_config.groups[gi].name, "カテゴリ") + " → トグル");
+                }
+                else
+                {
+                    lines.Add(DisplayName(_config.groups[b.groupIndices[0]].name, "カテゴリ") + " → トグル");
+                }
             }
-            foreach (var g in _config.groups.Where(g => g != null && string.IsNullOrEmpty(g.section)))
-                sb.AppendLine(indent + "├ " + DisplayName(g.name, "カテゴリ") + " → トグル");
+            if (hasPresets && _config.coordinatePlacement == CoordinatePlacement.Last) lines.Add(coordLine);
 
-            sb.Append(indent + "└ " + DisplayName(_config.coordinateMenuName, "コーディネイト") + " → 呼び出しボタン");
+            // 最上位の行の最後だけ「└」、それ以外は「├」（フォルダ内の行はそのまま）
+            int lastTop = lines.FindLastIndex(l => !l.StartsWith("│"));
+            for (int i = 0; i < lines.Count; i++)
+            {
+                string prefix = lines[i].StartsWith("│") ? "" : (i == lastTop ? "└ " : "├ ");
+                if (i > lastTop && lines[i].StartsWith("│")) lines[i] = "  " + lines[i].Substring(1); // 最後のフォルダの中身は縦線なし
+                sb.Append(indent + prefix + lines[i]);
+                if (i < lines.Count - 1) sb.AppendLine();
+            }
             return sb.ToString();
         }
 
@@ -1032,7 +1337,9 @@ namespace Metlab.Toggle
                 foreach (var it in g.items)
                 {
                     if (it == null) continue;
-                    bool on = IsItemOn(preset, g.name, it.name);
+                    bool? result = CostumeToggleConfig.ResolvePresetItem(preset, g, it); // 生成と同じ判定
+                    if (result == null) continue; // そのまま扱いは今の表示を残す
+                    bool on = result.Value;
                     foreach (var go in it.objects)
                     {
                         if (go == null) continue;
@@ -1045,15 +1352,27 @@ namespace Metlab.Toggle
             ShowNotification(new GUIContent("プレビューを適用（見た目確認用）"));
         }
 
-        private bool IsItemOn(CostumePreset preset, string groupName, string itemName)
-            => preset.entries.Any(e => e.on && e.groupName == groupName && e.itemName == itemName);
-
-        private void SetItemOn(CostumePreset preset, string groupName, string itemName, bool on)
+        // ツリー表示用：コーデ時そのまま扱いのアイテムのタグ（カテゴリ設定と違う時だけ表示して煩雑さを避ける）
+        private static string ItemKeepTag(CostumeGroup group, CostumeItem item)
         {
-            preset.entries.RemoveAll(e => e.groupName == groupName && e.itemName == itemName);
-            if (on)
-                preset.entries.Add(new PresetEntry { groupName = groupName, itemName = itemName, on = true });
+            if (item.presetUnsetMode == PresetUnsetMode.Keep && !group.keepIfUnsetInPreset) return "  [コーデ時そのまま]";
+            if (item.presetUnsetMode == PresetUnsetMode.Off && group.keepIfUnsetInPreset) return "  [コーデ時OFF]";
+            return "";
         }
+
+        private bool SelectedGroupKeeps()
+            => _selGroup >= 0 && _selGroup < _config.groups.Count && _config.groups[_selGroup] != null && _config.groups[_selGroup].keepIfUnsetInPreset;
+
+        private bool SelectedGroupIsExclusive()
+            => _selGroup >= 0 && _selGroup < _config.groups.Count && _config.groups[_selGroup] != null && _config.groups[_selGroup].exclusive;
+
+        // PresetUnsetMode の並び（Inherit, Keep, Off）に対応した表示名
+        private static GUIContent[] UnsetModeLabels(bool groupKeeps) => new[]
+        {
+            new GUIContent("カテゴリに従う（今は" + (groupKeeps ? "そのまま" : "OFF") + "）"),
+            new GUIContent("そのまま（外さない）"),
+            new GUIContent("OFFにする"),
+        };
 
         // =============================================================
         //  共通

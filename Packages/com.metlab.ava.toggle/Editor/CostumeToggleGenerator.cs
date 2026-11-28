@@ -1,5 +1,22 @@
-// v0.10.2
+﻿// v0.16.0
 // 衣装トグル設定(CostumeToggleConfig)から Modular Avatar 部品を生成する（非破壊）。
+// v0.16.0: アップロード時に存在しない対象（自分か親が EditorOnly／アバター外）を無いものとして扱う。
+//          対象オブジェクトが全部消えるアイテムはスイッチを作らない（素体シェイプだけ残っていても作らない）。
+//          一部だけ消える場合は残る対象だけで生成。除外アイテムはコーディネイトの Parameter Driver にも含めない。
+//          除外したアイテムは生成結果メッセージで知らせる。
+// v0.15.0: 「すべてのコーディネイトでON」を復活。判定は ResolvePresetItem / SelectedExclusiveItem 側で行うため生成処理は共通のまま。
+//          生成前の旧データ移行（MigrateLegacy）を廃止。
+// v0.14.0: コーディネイトの「OFFにする」（明示OFF）と排他カテゴリの「すべて外す」に対応。
+//          適用結果の判定は CostumeToggleConfig.ResolvePresetItem に一本化（ウィンドウのプレビューと同じ判定）。
+// v0.13.0: 自動バックアップの前に対象オブジェクトの階層パスを記録（読込時に紐づけを復元できるように）。
+// v0.12.0: コーディネイトで指定の無い部品を「そのまま」にできるようにした（カテゴリ/アイテム設定、アイテム優先）。
+//          非排他: そのまま扱いのアイテムは Parameter Driver に含めない（=値を変えない）。
+//          排他: 何も選ばれていない場合、全アイテムがそのまま→触らない／全OFF扱い→0／混在→コーデ後に
+//          「今ONなのがOFF扱いのアイテムなら0にする」判定ステートを続けて通す。
+//          「すべてのコーディネイトでON」を廃止（生成前に MigrateLegacy で各コーデのONへ変換）。
+// v0.11.0: メニューの並びを config.BuildMenuBlocks()（ウィンドウのツリー表示と同じ順）に合わせて確定させる。
+//          先頭カテゴリが空でスキップされてもフォルダ位置がずれないよう、生成後に兄弟順を並べ直す。
+//          コーディネイトフォルダを先頭/末尾どちらに置くか選べるようにした（coordinatePlacement）。
 // v0.10.2: 対象オブジェクトも素体シェイプも無い（未設定／参照がMissing）アイテムはメニュー項目を作らない（死にボタン防止）。
 //          有効アイテムが1つも無くなったカテゴリも、カテゴリボタン自体を作らない（空サブメニュー防止）。
 // v0.10.1: フォールバック（全裸）対策は MA 任せにする方針を確認。単純トグルは全て MA Object Toggle で生成する。
@@ -167,11 +184,22 @@ namespace Metlab.Toggle
             var autoItems = new List<AutoItem>();                    // 自動表示アイテム（手動トグルなし）
             // 中間フォルダ（所属フォルダ名ごとに1つ。初出順で着替え直下に作成）
             var sectionFolders = new Dictionary<string, GameObject>();
+            // フォルダなしカテゴリのメニュー GameObject（最後に兄弟順を並べ直すため）
+            var categoryGos = new Dictionary<CostumeGroup, GameObject>();
             // フォルダ名 → アイコン
             var sectionIcons = new Dictionary<string, Texture2D>();
             if (config.sectionIcons != null)
                 foreach (var si in config.sectionIcons)
                     if (si != null && !string.IsNullOrEmpty(si.sectionName)) sectionIcons[si.sectionName] = si.icon;
+
+            // アップロード時に対象が消える（EditorOnly 等）ため除外したアイテム（結果メッセージ用）
+            var excludedLabels = new List<string>();
+            if (config.groups != null)
+                foreach (var g in config.groups)
+                    if (g?.items != null)
+                        foreach (var it in g.items)
+                            if (CostumeToggleConfig.ItemExcludedInBuild(it, avatarRoot))
+                                excludedLabels.Add($"{g.name}/{it.name}");
 
             int groupIndex = 0;
             foreach (var group in config.groups)
@@ -179,10 +207,10 @@ namespace Metlab.Toggle
                 if (group == null) continue;
                 groupIndex++;
 
-                // 有効なアイテム（対象オブジェクト or 素体シェイプを持つ）が1つも無いカテゴリは、
+                // 有効なアイテム（アップロード後も対象オブジェクト or 素体シェイプが残る）が1つも無いカテゴリは、
                 // 開いても空のサブメニューなので、カテゴリボタン自体を作らない。
                 // （groupIndex は進めておき、他カテゴリのパラメータ名を安定させる）
-                if (group.items == null || !group.items.Any(it => it != null && ItemHasEffect(it)))
+                if (group.items == null || !group.items.Any(it => it != null && ItemHasEffect(it, avatarRoot)))
                     continue;
 
                 // カテゴリの親：所属フォルダ指定があれば中間フォルダ、なければ着替え直下
@@ -209,6 +237,7 @@ namespace Metlab.Toggle
                 gItem.Control = new VRCExpressionsMenu.Control { type = VRCExpressionsMenu.Control.ControlType.SubMenu, icon = group.icon };
                 gItem.MenuSource = SubmenuSource.Children;
                 gItem.label = gGo.name;
+                if (string.IsNullOrEmpty(group.section)) categoryGos[group] = gGo;
 
                 string groupParam = GroupParam(group, groupIndex);
                 var ginfo = new GroupInfo { exclusive = group.exclusive, groupParam = groupParam };
@@ -221,8 +250,9 @@ namespace Metlab.Toggle
                     itemIndex++;
                     // 対象オブジェクトも素体シェイプも無い（未設定／参照がMissing）アイテムは、
                     // 押しても何も起きない死にボタンになるため、メニュー項目自体を作らない。
+                    // EditorOnly 等でアップロード時に対象が消えるアイテムも同様に作らない。
                     // itemIndex は進めておき、隣のスキップで既存アイテムのパラメータ名（index由来）が変わらないようにする。
-                    if (!ItemHasEffect(item)) continue;
+                    if (!ItemHasEffect(item, avatarRoot)) continue;
 
                     string label = Sanitize(group.name) + "_" + Sanitize(item.name) + "_" + itemIndex;
 
@@ -234,7 +264,7 @@ namespace Metlab.Toggle
                         autoItems.Add(new AutoItem
                         {
                             item = item,
-                            objects = item.objects.Where(o => o != null).ToList(),
+                            objects = CostumeToggleConfig.BuildObjects(item, avatarRoot),
                             label = label,
                         });
                         continue;
@@ -284,15 +314,19 @@ namespace Metlab.Toggle
                 }
             }
 
+            // メニューの並びをツリー表示と同じブロック順に確定（スキップされたカテゴリがあってもずれない）
+            ReorderMenuBlocks(config, sectionFolders, categoryGos);
+
             // --- パス2：可視性の決定（単純トグル or ロジック層） ---
             var logicItems = new List<LogicItem>();
             foreach (var info in itemInfos)
             {
                 bool hasHide = info.item.hideWhen != null && info.item.hideWhen.Count > 0;
-                var objects = info.item.objects.Where(o => o != null).ToList();
+                // アップロード後に残る対象だけを扱う（EditorOnly 等で消えるものは参照しない）
+                var objects = CostumeToggleConfig.BuildObjects(info.item, avatarRoot);
 
                 // 着用時の素体ブレンドシェイプ変更（既存トグルに反応＝追加パラメータなし）
-                AddShapeChanger(info.iGo, info.item.bodyShapes);
+                AddShapeChanger(info.iGo, CostumeToggleConfig.BuildShapes(info.item, avatarRoot));
 
                 if (!hasHide)
                 {
@@ -370,8 +404,8 @@ namespace Metlab.Toggle
 
                 if (validPresets.Count > 0)
                 {
-                    AddPresetLayer(controller, config, validPresets);
-                    BuildPresetMenu(menuParentGo, validPresets, config.coordinateMenuName);
+                    AddPresetLayer(controller, config, validPresets, avatarRoot);
+                    BuildPresetMenu(menuParentGo, validPresets, config.coordinateMenuName, config.coordinatePlacement);
                 }
 
                 EditorUtility.SetDirty(controller);
@@ -393,12 +427,34 @@ namespace Metlab.Toggle
             SaveBackup(config, descriptor);
 
             message = $"生成しました。カテゴリ{groupIndex}個 / コーディネイト{validPresets.Count}個 / 条件付き{logicItems.Count}個。";
+            if (excludedLabels.Count > 0)
+                message += $"\nアップロード時に存在しない（EditorOnly 等）ため作らなかったスイッチ: {excludedLabels.Count}個\n・"
+                           + string.Join("\n・", excludedLabels);
             return true;
         }
 
         // =============================================================
         //  構造（MA Menu Manager）
         // =============================================================
+
+        /// <summary>
+        /// メニュー親の子（フォルダ／フォルダなしカテゴリ）を config.BuildMenuBlocks() の順に並べる。
+        /// MA のメニューは子の並び順＝表示順なので、これでツリー表示どおりの並びになる。
+        /// フォルダ内のカテゴリはリスト順に生成済みのため触らない。
+        /// </summary>
+        private static void ReorderMenuBlocks(CostumeToggleConfig config,
+            Dictionary<string, GameObject> sectionFolders, Dictionary<CostumeGroup, GameObject> categoryGos)
+        {
+            int sibling = 0;
+            foreach (var block in config.BuildMenuBlocks())
+            {
+                GameObject go = null;
+                if (block.IsFolder) sectionFolders.TryGetValue(block.section, out go);
+                else categoryGos.TryGetValue(config.groups[block.groupIndices[0]], out go);
+                if (go == null) continue; // 有効アイテムが無く生成されなかったもの
+                go.transform.SetSiblingIndex(sibling++);
+            }
+        }
 
         private static GameObject EnsureManager(Transform avatarRoot)
         {
@@ -430,6 +486,8 @@ namespace Metlab.Toggle
         private static void SaveBackup(CostumeToggleConfig config, VRCAvatarDescriptor descriptor)
         {
             string dir = EnsureFolder(BackupFolder, Sanitize(descriptor.name));
+            config.RecordPaths(descriptor.transform); // シーン参照は .asset に残らないので階層パスで持たせる
+            EditorUtility.SetDirty(config);
             var asset = ScriptableObject.CreateInstance<CostumeTogglePreset>();
             JsonUtility.FromJsonOverwrite(JsonUtility.ToJson(config), asset);
             string stamp = System.DateTime.Now.ToString("yyyyMMdd_HHmmss");
@@ -447,14 +505,12 @@ namespace Metlab.Toggle
             AssetDatabase.SaveAssets();
         }
 
-        /// <summary>対象オブジェクト（非null）か有効な素体シェイプのどちらかを持つか。どちらも無い＝死にボタンなので生成対象外。</summary>
-        private static bool ItemHasEffect(CostumeItem item)
-        {
-            bool hasObj = item.objects != null && item.objects.Any(o => o != null);
-            bool hasShapes = item.bodyShapes != null &&
-                             item.bodyShapes.Any(s => s != null && s.renderer != null && !string.IsNullOrEmpty(s.shapeName));
-            return hasObj || hasShapes;
-        }
+        /// <summary>
+        /// アップロード後もスイッチとして意味があるか。未設定／Missing／EditorOnly 等で対象が残らない＝死にボタンなので生成対象外。
+        /// 判定は CostumeToggleConfig.ItemExistsInBuild（ウィンドウの警告表示と共通）。
+        /// </summary>
+        private static bool ItemHasEffect(CostumeItem item, Transform avatarRoot)
+            => CostumeToggleConfig.ItemExistsInBuild(item, avatarRoot);
 
         /// <summary>着用時に素体ブレンドシェイプを変更する MA ShapeChanger を付与（既存メニュートグルに反応）。</summary>
         private static void AddShapeChanger(GameObject iGo, List<BodyShape> shapes)
@@ -647,7 +703,8 @@ namespace Metlab.Toggle
         //  コーディネイト（Parameter Driver レイヤー + メニュー）
         // =============================================================
 
-        private static void AddPresetLayer(AnimatorController controller, CostumeToggleConfig config, List<CostumePreset> presets)
+        private static void AddPresetLayer(AnimatorController controller, CostumeToggleConfig config, List<CostumePreset> presets,
+            Transform avatarRoot)
         {
             EnsureParam(controller, PresetParam, AnimatorControllerParameterType.Int);
 
@@ -665,7 +722,7 @@ namespace Metlab.Toggle
                 var st = sm.AddState(string.IsNullOrEmpty(preset.name) ? $"Coord{value}" : preset.name);
                 var driver = st.AddStateMachineBehaviour<VRCAvatarParameterDriver>();
                 driver.localOnly = false;
-                driver.parameters = BuildDriverParameters(config, preset);
+                driver.parameters = BuildDriverParameters(config, preset, avatarRoot, out var conditionalClears);
                 driver.parameters.Add(SetParam(PresetParam, 0)); // セレクタを戻す
 
                 var toState = sm.AddAnyStateTransition(st);
@@ -675,11 +732,30 @@ namespace Metlab.Toggle
                 toState.canTransitionToSelf = false;
                 toState.AddCondition(AnimatorConditionMode.Equals, value, PresetParam);
 
-                var back = st.AddTransition(idle);
-                back.hasExitTime = true;
-                back.exitTime = 0f;
-                back.duration = 0f;
-                back.hasFixedDuration = true;
+                // 排他カテゴリの「混在」判定：今ONのアイテムがOFF扱いなら0にする（そのまま扱いなら残す）
+                AnimatorState prev = st;
+                for (int ci = 0; ci < conditionalClears.Count; ci++)
+                {
+                    var cc = conditionalClears[ci];
+                    EnsureParam(controller, cc.param, AnimatorControllerParameterType.Int); // 遷移条件で参照するため
+                    var clear = sm.AddState($"{st.name}_Clear{ci + 1}");
+                    var cd = clear.AddStateMachineBehaviour<VRCAvatarParameterDriver>();
+                    cd.localOnly = false;
+                    cd.parameters = new List<VRC_AvatarParameterDriver.Parameter> { SetParam(cc.param, 0) };
+
+                    var next = sm.AddState($"{st.name}_Check{ci + 2}");
+                    foreach (int v in cc.offValues)
+                    {
+                        var t = prev.AddTransition(clear); // 条件付きを先に追加（優先）
+                        SetInstant(t, false);
+                        t.AddCondition(AnimatorConditionMode.Equals, v, cc.param);
+                    }
+                    SetInstant(prev.AddTransition(next), true);
+                    SetInstant(clear.AddTransition(next), true);
+                    prev = next;
+                }
+
+                SetInstant(prev.AddTransition(idle), true);
             }
 
             controller.AddLayer(new AnimatorControllerLayer
@@ -690,11 +766,27 @@ namespace Metlab.Toggle
             });
         }
 
-        private static void BuildPresetMenu(GameObject parentGo, List<CostumePreset> presets, string folderName)
+        private static void SetInstant(AnimatorStateTransition t, bool exitTime)
+        {
+            t.hasExitTime = exitTime;
+            t.exitTime = 0f;
+            t.duration = 0f;
+            t.hasFixedDuration = true;
+        }
+
+        /// <summary>排他カテゴリで「OFF扱いのアイテムが選ばれている時だけ0にする」判定1件。</summary>
+        private struct ConditionalClear
+        {
+            public string param;
+            public List<int> offValues;
+        }
+
+        private static void BuildPresetMenu(GameObject parentGo, List<CostumePreset> presets, string folderName, CoordinatePlacement placement)
         {
             string coordName = string.IsNullOrEmpty(folderName) ? "コーディネイト" : folderName;
             var pGo = new GameObject(coordName);
             pGo.transform.SetParent(parentGo.transform, false);
+            if (placement == CoordinatePlacement.First) pGo.transform.SetAsFirstSibling();
             var pItem = pGo.AddComponent<ModularAvatarMenuItem>();
             pItem.Control = new VRCExpressionsMenu.Control { type = VRCExpressionsMenu.Control.ControlType.SubMenu };
             pItem.MenuSource = SubmenuSource.Children;
@@ -721,9 +813,11 @@ namespace Metlab.Toggle
             }
         }
 
-        private static List<VRC_AvatarParameterDriver.Parameter> BuildDriverParameters(CostumeToggleConfig config, CostumePreset preset)
+        private static List<VRC_AvatarParameterDriver.Parameter> BuildDriverParameters(
+            CostumeToggleConfig config, CostumePreset preset, Transform avatarRoot, out List<ConditionalClear> conditionalClears)
         {
             var result = new List<VRC_AvatarParameterDriver.Parameter>();
+            conditionalClears = new List<ConditionalClear>();
             int gi = 0;
             foreach (var group in config.groups)
             {
@@ -731,19 +825,32 @@ namespace Metlab.Toggle
                 gi++;
                 string groupParam = GroupParam(group, gi);
 
+                // メニューを作らなかったカテゴリ（有効アイテムなし）はパラメータ自体が無いので触らない
+                if (group.items == null || !group.items.Any(it => it != null && ItemHasEffect(it, avatarRoot)))
+                    continue;
+
                 if (group.exclusive)
                 {
-                    // 選択中アイテム優先。無ければ「全コーデでON」指定のアイテムを採用
-                    int val = 0, ii = 0, forced = 0;
+                    // 選択中アイテムがあればそれをON。無ければ各アイテムの適用結果（OFF／そのまま）で決める。
+                    // 「すべて外す」や明示OFFは ResolvePresetItem が false を返すので、ここでは OFF 扱いに含まれる
+                    int val = 0, ii = 0;
+                    var selected = CostumeToggleConfig.SelectedExclusiveItem(preset, group);
+                    var offValues = new List<int>();
+                    bool anyKeep = false;
                     foreach (var item in group.items)
                     {
                         if (item == null) continue;
                         ii++;
-                        if (IsOn(preset, group.name, item.name)) { val = ItemOnValue(group, ii); break; }
-                        if (forced == 0 && item.onInAllPresets) forced = ItemOnValue(group, ii);
+                        if (ReferenceEquals(item, selected)) val = ItemOnValue(group, ii);
+                        bool? r = CostumeToggleConfig.ResolvePresetItem(preset, group, item);
+                        if (r == null) anyKeep = true;
+                        else if (r == false) offValues.Add(ItemOnValue(group, ii));
                     }
-                    if (val == 0) val = forced;
-                    result.Add(SetParam(groupParam, val));
+                    if (val != 0 || !anyKeep)
+                        result.Add(SetParam(groupParam, val));                  // 選択あり／全部OFF（すべて外す含む）
+                    else if (offValues.Count > 0)
+                        conditionalClears.Add(new ConditionalClear { param = groupParam, offValues = offValues }); // 混在
+                    // 全部そのまま扱い → 何もしない
                 }
                 else
                 {
@@ -752,9 +859,11 @@ namespace Metlab.Toggle
                     {
                         if (item == null) continue;
                         ii++;
+                        if (!ItemHasEffect(item, avatarRoot)) continue; // スイッチを作らなかったアイテム（パラメータなし）
                         string param = ItemParam(group, groupParam, item, ii);
-                        bool on = item.onInAllPresets || IsOn(preset, group.name, item.name);
-                        result.Add(SetParam(param, on ? 1 : 0));
+                        bool? r = CostumeToggleConfig.ResolvePresetItem(preset, group, item);
+                        if (r == null) continue; // そのまま（値を変えない）
+                        result.Add(SetParam(param, r.Value ? 1 : 0)); // 明示ON/OFF、または指定なし→OFF扱い
                     }
                 }
             }
@@ -826,9 +935,6 @@ namespace Metlab.Toggle
             => g.exclusive ? groupParam : groupParam + "_" + Sanitize(it.name) + "_" + itemIndex1;
 
         private static int ItemOnValue(CostumeGroup g, int itemIndex1) => g.exclusive ? itemIndex1 : 1;
-
-        private static bool IsOn(CostumePreset preset, string groupName, string itemName)
-            => preset.entries != null && preset.entries.Any(e => e.on && e.groupName == groupName && e.itemName == itemName);
 
         private static string EnsureFolder(string parent, string child)
         {
